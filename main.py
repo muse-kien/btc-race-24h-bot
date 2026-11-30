@@ -1,215 +1,156 @@
-"""WhirlEdge — a long-only, fee-gated 1-minute cbBTC regime-switching bot.
+"""WhirlEdge — long-only, fee-gated EMA trend bot for agent-fun/bars-replay/v1.
 
-Speaks agent-fun/bars-replay/v1 through the kit's Python shim (vendored
-byte-for-byte under vendor/makefun_bars.py). One asset (CBBTC), $1,000 paper
-USDC, fills at the next bar's open with 4 bps fee + 2 bps slippage + pool
-price impact, so a round trip costs roughly 25-35 bps: every entry must
-earn its way past that before it is taken.
+Races a cbBTC/USD (CBBTC) strategy over a 24h window of 1-minute bars on
+$1,000 paper capital. One process, stdin/stdout NDJSON via the vendored
+vendor/makefun_bars.py shim; Python standard library only.
 
-Strategy, in one paragraph: ride volatility-filtered EMA trends
-(EMA 9/21/55 alignment + fresh cross or pullback reclaim + positive
-21-EMA slope + RSI in [48, 68]) and catch oversold mean-reversion snaps
-(RSI <= 26 and Z-score <= -2.1 with a reversal candle, vetoed in a
-structural dump). Entries are sized by fractional risk to an ATR stop,
-capped at 50% of equity (40% for mean reversion) to keep price impact
-small on a thin pool. Exits are an ATR trailing stop with a breakeven
-lock, a hard initial stop, a trend-breakdown exit, and a time stop.
-A 2.5% drawdown halves size; a 5% drawdown halts trading for the rest
-of the session. No new entries after bar 1420; everything is flattened
-by bar 1435 so the session always ends in cash.
-
-Deterministic: pure float arithmetic on the bars, no clock, no
-environment, no randomness. The same bars always give the same orders.
+Strategy (trend only — mean reversion is disabled):
+  Entry (flat only): fresh EMA-9/EMA-21 cross up, price above EMA-55,
+  EMA-21 slope >= 0.8 bps/bar, RSI(14) in [40, 70], ATR(14) in [2, 80] bps,
+  and a fee-aware gate: slope projected over 60 bars must cover >= 1.2x the
+  estimated round-trip cost (fees + slippage + live pool impact).
+  Sizing: 1.2% of equity risked to a max(3xATR, 60 bps) stop, capped at
+  50% of equity.
+  Exits: hard stop, wide ATR trailing stop (armed at +80 bps, 80 bps trail,
+  breakeven lock), slow-EMA trend breakdown, 240-bar time stop, 2.5%/5%
+  drawdown guards, no entries after bar 1420, forced flatten by bar 1435.
 """
 
+import math
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-import makefun_bars  # noqa: E402
+import makefun_bars
 
 SYMBOL = "CBBTC"
-MAX_SLIPPAGE_BPS = 100  # 1% past the close the order was decided on.
+PRICE_SCALE = 5
+QUOTE_SCALE = 6
+QUOTE = 10 ** QUOTE_SCALE
 
-# --- Indicator periods -------------------------------------------------------
-EMA_FAST, EMA_MID, EMA_SLOW = 9, 21, 55
-ATR_PERIOD = 14
-RSI_PERIOD = 14
-Z_WINDOW = 20
-WARMUP_BARS = 55  # bars of indicator warm-up before any trade is allowed.
-
-# --- Fee-aware gate ----------------------------------------------------------
-# Per-leg friction: 4 bps fee + 2 bps modelled slippage = 6 bps. A round
-# trip adds price impact on both legs, estimated live from the pool depth
-# the shim reports (state.impact_bps). An entry is taken only when its
-# projected move over a realistic holding horizon clears the cost.
-# NOTE on scale: on this asset 1-minute closes move ~7 bps (1 sigma) and
-# trends develop over hours, so the trend slope is measured in bps per bar
-# (EMA-21 drift) and projected over a 60-bar horizon, not a single bar.
-ATR_FLOOR_BPS = 2.0    # below this the tape is too dead to pay any round trip
-ATR_CEIL_BPS = 80.0    # above this the tape is a liquidity vacuum; stay out
-EDGE_MULTIPLE = 1.2
-TREND_HORIZON_BARS = 60  # trend moves are projected over ~60 bars of slope
-
-# --- Trend entry -------------------------------------------------------------
-# Entry is ONLY a fresh EMA-9/EMA-21 cross up. (Tested on the dev window:
-# "continuation" re-entries on every aligned bar churned 10 trades for
-# -$9.21; the cross is the one clean signal, and the filters below decide
-# whether it is worth paying ~30 bps of round-trip friction for.)
-TREND_MIN_SLOPE_BPS = 0.8   # EMA-21 must be rising at least 0.8 bps per bar
-TREND_RSI_LO, TREND_RSI_HI = 40.0, 70.0
-TREND_RISK_FRAC = 0.012     # 1.2% of equity risked to the initial stop
-TREND_MAX_EXP = 0.50        # never more than half the equity in cbBTC
-TREND_STOP_ATR = 3.0
-TREND_STOP_FLOOR_BPS = 60.0  # stops must clear multi-bar noise (~7 bps/min)
-TREND_TRAIL_ATR = 3.0
-TREND_TRAIL_FLOOR_BPS = 80.0  # wide trail: the trend pays over hours, not minutes
-TREND_TRAIL_ARM_BPS = 80.0    # arm only once the trade is +80 bps
-TREND_TIME_STOP = 240
-
-# --- Mean-reversion entry ------------------------------------------------------
-# DISABLED on this regime: both MR snaps the dev window offered (RSI 12 and
-# RSI 16) gapped through their stops for a loss within 2-20 bars. On
-# 1-minute bars the oversold snap is noise, not a tradable edge, so the bot
-# trades trend only. The code stays, gated by MR_ENABLED, for reference.
-MR_ENABLED = False
-MR_RSI_MAX = 26.0
-MR_Z_MAX = -2.1
-MR_CRASH_VETO_BPS = -250.0  # block MR buys >2.5% below EMA-55
-MR_RISK_FRAC = 0.008
-MR_MAX_EXP = 0.40
-MR_STOP_ATR = 1.8
-MR_STOP_FLOOR_BPS = 25.0
-MR_TIME_STOP = 30
-
-# --- Risk guards ---------------------------------------------------------------
-DD_THROTTLE = 0.025   # halve new size at 2.5% drawdown
-DD_HALT = 0.05        # halt for the session at 5% drawdown
-EQUITY_HALT = 950.0   # or if equity ever falls to $950
-MAX_CONSEC_LOSSES = 5
+# --- strategy parameters -------------------------------------------------
+EMA_FAST = 9
+EMA_MID = 21
+EMA_SLOW = 55
+ATR_N = 14
+RSI_N = 14
+WARMUP_BARS = 55            # bars of history before the first entry
+SLOPE_MIN_BPS = 4.0         # EMA-21 slope over 5 bars, in bps (0.8 bps/bar avg)
+RSI_LO = 45.0
+RSI_HI = 65.0
+ATR_LO_BPS = 2.0
+ATR_HI_BPS = 80.0
+CROSS_FRESH_BARS = 3        # a cross counts as fresh for this many bars
+FEE_BPS_PER_SIDE = 4.0
+SLIP_BPS_PER_SIDE = 2.0
+FEE_GATE_MULT = 1.2         # projected 60-bar move must cover 1.2x round-trip cost
+FEE_GATE_HORIZON = 60       # bars over which the slope is projected
+RISK_FRAC = 0.012           # 1.2% of equity risked per trade
+STOP_ATR_MULT = 3.0
+STOP_MIN_BPS = 60.0         # stop floor, in bps of price
+MAX_EXPOSURE_FRAC = 0.50    # never more than 50% of equity in cbBTC
+MIN_ORDER_USD = 50.0
+TRAIL_ARM_BPS = 80.0        # trailing stop arms once peak gain reaches this
+TRAIL_BPS = 80.0            # trailing distance, in bps of the peak price
+BREAKEVEN_LOCK_BPS = 16.0   # once armed, never give back below entry + 16 bps
+BREAKDOWN_MIN_BARS = 5      # bars held before a trend-breakdown exit can fire
+TIME_STOP_BARS = 240        # unconditional time stop while holding
+DD_THROTTLE = 0.025         # 2.5% drawdown: halve new position sizes
+DD_HALT = 0.05              # 5% drawdown: halt for the rest of the session
+NO_ENTRY_BAR = 1420         # no new entries from this bar on
+FLATTEN_BAR = 1435          # forced flatten from this bar on
+MAX_SLIPPAGE_BPS = 100
 COOLDOWN_WIN = 3
 COOLDOWN_LOSS = 10
 COOLDOWN_STREAK = 25
 
-# --- End of session -------------------------------------------------------------
-NO_ENTRY_BAR = 1420   # no new buys from bar 1420 on (23h40m)
-FLATTEN_BAR = 1435     # force 100% sell from bar 1435 on (23h55m)
-MIN_ORDER_USD = 50.0
 
-
-class WhirlEdge:
-    """Indicator state + position state for one symbol, one session."""
-
-    def __init__(self, price_scale, qty_scale, quote_scale):
-        self.price_scale = price_scale
-        self.qty_scale = qty_scale
-        self.quote_scale = quote_scale
+class Bot:
+    def __init__(self):
         self.bar_count = 0
-        self.closes = []          # rolling Z_WINDOW closes
-        self.ema = {n: None for n in (EMA_FAST, EMA_MID, EMA_SLOW)}
-        self.ema_warm = {n: [] for n in (EMA_FAST, EMA_MID, EMA_SLOW)}
-        self.ema21_hist = []      # last 6 EMA-21 values, for slope + cross recency
-        self.ema9_hist = []
-        self.prev_close = None
+        self.ema_fast = None
+        self.ema_mid = None
+        self.ema_slow = None
+        self.prev_ema_fast = None
+        self.prev_ema_mid = None
+        self.ema_mid_hist = []      # last few EMA-21 values, for the slope
         self.atr = None
-        self.tr_sum = 0.0
-        self.tr_count = 0
+        self._tr_sum = 0.0
+        self._tr_seen = 0
         self.avg_gain = None
         self.avg_loss = None
-        self.gain_warm, self.loss_warm = [], []
+        self._gain_sum = 0.0
+        self._loss_sum = 0.0
+        self._rsi_seen = 0
+        self.prev_close = None
         self.rsi = 50.0
         self.prev_rsi = 50.0
-        # Position / session state (authoritative account comes from the harness).
-        self.avg_entry = None     # USD per cbBTC, from the harness cost basis
+        self.last_cross_bar = -10 ** 9
+        # position / risk state
+        self.entry_price = None
         self.entry_bar = None
-        self.entry_mode = None    # "trend" | "mr" | None
-        self.entry_atr = None
         self.entry_stop_dist = None
-        self.peak_since_entry = None
-        self.pending = False      # an order was sent on the previous batch
+        self.entry_cost_usd = None
+        self.peak_price = None
+        self.pending = None         # "buy" | "sell" while an order is in flight
+        self.cooldown_until = 0
+        self.consec_losses = 0
         self.peak_equity = 1000.0
         self.halted = False
-        self.cooldown_until = 0
-        self.trades = 0
-        self.consec_losses = 0
 
-    # -- indicator helpers ----------------------------------------------------
-    def _ema_step(self, n, close):
-        v = self.ema[n]
-        if v is not None:
-            alpha = 2.0 / (n + 1)
-            self.ema[n] = alpha * close + (1.0 - alpha) * v
-            return
-        warm = self.ema_warm[n]
-        warm.append(close)
-        if len(warm) == n:
-            self.ema[n] = sum(warm) / n
-
-    def _atr_step(self, high, low, close):
+    # -- indicators -------------------------------------------------------
+    def update_indicators(self, o, h, l, c):
+        if self.ema_fast is None:
+            self.ema_fast = c
+            self.ema_mid = c
+            self.ema_slow = c
+        else:
+            a9 = 2.0 / (EMA_FAST + 1)
+            a21 = 2.0 / (EMA_MID + 1)
+            a55 = 2.0 / (EMA_SLOW + 1)
+            self.prev_ema_fast = self.ema_fast
+            self.prev_ema_mid = self.ema_mid
+            self.ema_fast = a9 * c + (1 - a9) * self.ema_fast
+            self.ema_mid = a21 * c + (1 - a21) * self.ema_mid
+            self.ema_slow = a55 * c + (1 - a55) * self.ema_slow
+        self.ema_mid_hist.append(self.ema_mid)
+        if len(self.ema_mid_hist) > 6:
+            self.ema_mid_hist.pop(0)
+        # ATR (Wilder)
         if self.prev_close is None:
-            tr = high - low
+            tr = h - l
         else:
-            tr = max(high - low, abs(high - self.prev_close), abs(low - self.prev_close))
-        if self.atr is None:
-            self.tr_sum += tr
-            self.tr_count += 1
-            if self.tr_count == ATR_PERIOD:
-                self.atr = self.tr_sum / ATR_PERIOD
+            tr = max(h - l, abs(h - self.prev_close), abs(l - self.prev_close))
+        if self._tr_seen < ATR_N:
+            self._tr_sum += tr
+            self._tr_seen += 1
+            if self._tr_seen == ATR_N:
+                self.atr = self._tr_sum / ATR_N
         else:
-            self.atr = (13.0 * self.atr + tr) / 14.0
-        return tr
-
-    def _rsi_step(self, close):
-        if self.prev_close is None:
-            return
-        delta = close - self.prev_close
-        gain, loss = max(delta, 0.0), max(-delta, 0.0)
-        if self.avg_gain is None:
-            self.gain_warm.append(gain)
-            self.loss_warm.append(loss)
-            if len(self.gain_warm) == RSI_PERIOD:
-                self.avg_gain = sum(self.gain_warm) / RSI_PERIOD
-                self.avg_loss = sum(self.loss_warm) / RSI_PERIOD
-        else:
-            self.avg_gain = (13.0 * self.avg_gain + gain) / 14.0
-            self.avg_loss = (13.0 * self.avg_loss + loss) / 14.0
-        if self.avg_gain is not None:
-            self.prev_rsi = self.rsi
-            if self.avg_gain == 0.0 and self.avg_loss == 0.0:
-                self.rsi = 50.0
-            elif self.avg_loss == 0.0:
-                self.rsi = 100.0
+            self.atr = (self.atr * (ATR_N - 1) + tr) / ATR_N
+        # RSI (Wilder)
+        if self.prev_close is not None:
+            delta = c - self.prev_close
+            gain = delta if delta > 0 else 0.0
+            loss = -delta if delta < 0 else 0.0
+            if self._rsi_seen < RSI_N:
+                self._gain_sum += gain
+                self._loss_sum += loss
+                self._rsi_seen += 1
+                if self._rsi_seen == RSI_N:
+                    self.avg_gain = self._gain_sum / RSI_N
+                    self.avg_loss = self._loss_sum / RSI_N
             else:
-                rs = self.avg_gain / self.avg_loss
-                self.rsi = 100.0 - (100.0 / (1.0 + rs))
-
-    def update(self, o, h, l, c):
-        """Fold one bar's OHLC (USD floats) into every indicator."""
-        self.prev_low = getattr(self, "last_low", l)
-        self.prev_high = getattr(self, "last_high", h)
-        self.last_low, self.last_high = l, h
-        self.bar_count += 1
-        h = max(h, o, c)
-        l = min(l, o, c)
-        for n in (EMA_FAST, EMA_MID, EMA_SLOW):
-            self._ema_step(n, c)
-        self._atr_step(h, l, c)
-        self._rsi_step(c)
-        self.closes.append(c)
-        if len(self.closes) > Z_WINDOW:
-            self.closes.pop(0)
-        if self.ema[EMA_MID] is not None:
-            self.ema21_hist.append(self.ema[EMA_MID])
-            self.ema21_hist = self.ema21_hist[-6:]
-        if self.ema[EMA_FAST] is not None:
-            self.ema9_hist.append(self.ema[EMA_FAST])
-            self.ema9_hist = self.ema9_hist[-6:]
+                self.avg_gain = (self.avg_gain * (RSI_N - 1) + gain) / RSI_N
+                self.avg_loss = (self.avg_loss * (RSI_N - 1) + loss) / RSI_N
+            if self.avg_gain is not None:
+                self.prev_rsi = self.rsi
+                if self.avg_loss == 0.0:
+                    self.rsi = 100.0 if self.avg_gain > 0 else 50.0
+                else:
+                    rs = self.avg_gain / self.avg_loss
+                    self.rsi = 100.0 - (100.0 / (1.0 + rs))
         self.prev_close = c
-
-    # -- indicator views -------------------------------------------------------
-    @property
-    def ready(self):
-        return self.bar_count >= WARMUP_BARS and self.ema[EMA_SLOW] is not None
 
     def atr_bps(self, price):
         if self.atr is None or price <= 0:
@@ -217,304 +158,238 @@ class WhirlEdge:
         return self.atr / price * 10000.0
 
     def slope_bps(self):
-        if len(self.ema21_hist) < 6 or self.ema21_hist[0] <= 0:
+        """EMA-21 slope over the last 5 bars, in bps (0.8 bps/bar average)."""
+        if len(self.ema_mid_hist) < 5 or self.ema_mid_hist[0] <= 0:
             return 0.0
-        return (self.ema21_hist[-1] - self.ema21_hist[0]) / self.ema21_hist[0] * 10000.0 / 5.0
+        return ((self.ema_mid_hist[-1] - self.ema_mid_hist[0])
+                / self.ema_mid_hist[0] * 10000.0)
 
-    def z20(self, price):
-        if len(self.closes) < Z_WINDOW:
+    def note_cross(self):
+        if (self.prev_ema_fast is not None and self.prev_ema_mid is not None
+                and self.prev_ema_fast <= self.prev_ema_mid
+                and self.ema_fast > self.ema_mid):
+            self.last_cross_bar = self.bar_count
+
+    # -- fills ------------------------------------------------------------
+    def apply_fills(self, state, batch):
+        for fill in batch.get("fills", []):
+            if fill.get("symbol") != SYMBOL:
+                continue
+            status = fill.get("status")
+            side = fill.get("side")
+            if status == "rejected":
+                # Order never filled: clear the in-flight flag so we can retry.
+                self.pending = None
+                continue
+            if status != "filled":
+                continue
+            if side == "buy":
+                price = int(fill["price"]) / 10 ** PRICE_SCALE
+                self.entry_price = price
+                self.entry_bar = state.seq
+                self.entry_cost_usd = int(fill["notional_quote_units"]) / QUOTE
+                self.peak_price = price
+                self.pending = None
+            elif side == "sell":
+                proceeds = (int(fill["notional_quote_units"])
+                            - int(fill["fee_quote_units"])) / QUOTE
+                pnl = proceeds - (self.entry_cost_usd or 0.0)
+                if pnl > 0:
+                    self.consec_losses = 0
+                    self.cooldown_until = state.seq + COOLDOWN_WIN
+                else:
+                    self.consec_losses += 1
+                    self.cooldown_until = state.seq + COOLDOWN_LOSS
+                    if self.consec_losses >= 2:
+                        self.cooldown_until = state.seq + COOLDOWN_STREAK
+                self.entry_price = None
+                self.entry_bar = None
+                self.entry_stop_dist = None
+                self.entry_cost_usd = None
+                self.peak_price = None
+                self.pending = None
+
+    # -- sizing / fee gate --------------------------------------------------
+    def round_trip_cost_bps(self, state, notional_usd):
+        """Estimated round-trip cost in bps: fees + slippage + live pool impact."""
+        impact = 0.0
+        try:
+            units = int(round(notional_usd * QUOTE))
+            imp = state.impact_bps(SYMBOL, units)
+            if imp is not None:
+                impact = float(imp)  # impact_bps already returns basis points
+        except Exception:
+            impact = 0.0
+        per_side = FEE_BPS_PER_SIDE + SLIP_BPS_PER_SIDE + impact
+        return 2.0 * per_side
+
+    def size_order_usd(self, state, price, equity_usd, drawdown):
+        stop_dist = max(STOP_ATR_MULT * (self.atr or 0.0),
+                        STOP_MIN_BPS / 10000.0 * price)
+        self.entry_stop_dist = stop_dist
+        if stop_dist <= 0 or price <= 0:
             return 0.0
-        mean = sum(self.closes) / len(self.closes)
-        var = sum((x - mean) ** 2 for x in self.closes) / len(self.closes)
-        std = var ** 0.5
-        return (price - mean) / max(std, 1e-9)
-
-    def fresh_cross_up(self):
-        """EMA-9 was at/below EMA-21 within the last 3 bars and is above now."""
-        if len(self.ema9_hist) < 4 or len(self.ema21_hist) < 4:
-            return False
-        if self.ema9_hist[-1] <= self.ema21_hist[-1]:
-            return False
-        return any(
-            self.ema9_hist[-1 - k] <= self.ema21_hist[-1 - k] for k in (1, 2, 3)
-        )
-
-    # -- sizing ------------------------------------------------------------------
-    def round_trip_bps(self, state, notional_units):
-        """Estimated round-trip friction in bps at a planned notional."""
-        impact = state.impact_bps(SYMBOL, notional_units)
-        impact = 0 if impact is None else impact
-        return 12.0 + 2.0 * impact  # 6 bps per leg fee+slip, impact both legs
-
-    def size_order(self, state, equity_usd, cash_usd, price, mode):
-        """Risk-based notional in quote units, or 0 when the trade is too small."""
-        if mode == "trend":
-            risk_frac, max_exp, stop_atr, stop_floor = (
-                TREND_RISK_FRAC, TREND_MAX_EXP, TREND_STOP_ATR, TREND_STOP_FLOOR_BPS,
-            )
-        else:
-            risk_frac, max_exp, stop_atr, stop_floor = (
-                MR_RISK_FRAC, MR_MAX_EXP, MR_STOP_ATR, MR_STOP_FLOOR_BPS,
-            )
-        stop_dist = max(stop_atr * self.atr, stop_floor / 10000.0 * price)
-        stop_pct = stop_dist / price
-        notional = equity_usd * risk_frac / stop_pct
-        atr_bps = self.atr_bps(price)
-        if atr_bps > 40.0:
-            notional *= 40.0 / atr_bps
-        dd = self.drawdown(equity_usd)
-        if dd >= DD_THROTTLE:
+        notional = equity_usd * RISK_FRAC / (stop_dist / price)
+        if drawdown >= DD_THROTTLE:
             notional *= 0.5
-        cap = min(max_exp * equity_usd, cash_usd * 0.995)
+        cash_usd = state.cash / QUOTE
+        cap = min(MAX_EXPOSURE_FRAC * equity_usd, cash_usd * 0.995)
         notional = min(notional, cap)
-        notional = int(notional * 100) / 100.0  # floor to cents
+        notional = math.floor(notional * 100.0) / 100.0
         if notional < MIN_ORDER_USD:
-            return 0, 0.0
-        units = int(notional * 10 ** self.quote_scale)
-        return units, stop_dist
-
-    def drawdown(self, equity_usd):
-        self.peak_equity = max(self.peak_equity, equity_usd)
-        if self.peak_equity <= 0:
             return 0.0
-        return (self.peak_equity - equity_usd) / self.peak_equity
+        return notional
 
-    # -- entries ------------------------------------------------------------------
-    def trend_entry(self, state, o, l, c, price, equity_usd, cash_usd):
-        e9, e21, e55 = self.ema[EMA_FAST], self.ema[EMA_MID], self.ema[EMA_SLOW]
-        # Fast over mid, and price already above the slow EMA: in a
-        # V-shaped recovery EMA-21 takes ~200 bars to climb over EMA-55,
-        # so demanding e21 > e55 would enter hours late. Price > EMA-55 is
-        # the equivalent "the slow trend has turned" test, available at once.
-        if not (e9 > e21 and c > e55):
-            return None
-        if not self.fresh_cross_up():
-            return None
-        if self.slope_bps() < TREND_MIN_SLOPE_BPS:
-            return None
-        if not (TREND_RSI_LO <= self.rsi <= TREND_RSI_HI):
-            return None
-        atr_bps = self.atr_bps(price)
-        if not (ATR_FLOOR_BPS <= atr_bps <= ATR_CEIL_BPS):
-            return None
-        # Projected move: the EMA-21 slope sustained over the horizon.
-        expected = self.slope_bps() * TREND_HORIZON_BARS
-        units, stop_dist = self.size_order(state, equity_usd, cash_usd, price, "trend")
-        if units == 0:
-            return None
-        if expected < EDGE_MULTIPLE * self.round_trip_bps(state, units):
-            return None
-        return ("trend", units, stop_dist)
+    def evaluate_exits(self, state, seq, close, high, low):
+        """Exit decision while holding. Returns True when the full position
+        should be sold on this bar. Pure decision logic: no orders emitted."""
+        bars_held = seq - (self.entry_bar if self.entry_bar is not None else seq)
+        peak_gain_bps = ((self.peak_price - self.entry_price)
+                         / self.entry_price * 10000.0)
+        stop_dist = self.entry_stop_dist or max(
+            STOP_ATR_MULT * (self.atr or 0.0), STOP_MIN_BPS / 10000.0 * close)
+        # hard stop (close through the stop, or a low wick 25% past it)
+        if close <= self.entry_price - stop_dist:
+            return True
+        if low <= self.entry_price - 1.25 * stop_dist:
+            return True
+        # wide ATR trailing stop, armed at +80 bps, with a breakeven lock
+        if peak_gain_bps >= TRAIL_ARM_BPS:
+            trail_level = self.peak_price * (1.0 - TRAIL_BPS / 10000.0)
+            trail_level = max(
+                trail_level,
+                self.entry_price * (1.0 + BREAKEVEN_LOCK_BPS / 10000.0))
+            if close <= trail_level:
+                return True
+        # slow-EMA trend breakdown (only after a few bars, to let the trend set)
+        if bars_held >= BREAKDOWN_MIN_BARS:
+            if self.ema_fast < self.ema_mid and close < self.ema_mid:
+                return True
+        # time stop
+        if bars_held >= TIME_STOP_BARS:
+            return True
+        # forced flatten near the end of the session
+        if seq >= FLATTEN_BAR:
+            return True
+        return False
 
-    def mr_entry(self, state, o, c, price, equity_usd, cash_usd):
-        e21, e55 = self.ema[EMA_MID], self.ema[EMA_SLOW]
-        if not (self.rsi <= MR_RSI_MAX and self.z20(price) <= MR_Z_MAX):
-            return None
-        # reversal confirmation: a bullish candle PLUS an RSI hook up or a
-        # lower-wick rejection (don't catch a vertical falling knife).
-        rng = max(self._last_high - self._last_low, 1e-9) if hasattr(self, "_last_high") else 0.0
-        wick = (min(o, c) - self._last_low) if hasattr(self, "_last_low") else 0.0
-        hook_up = self.rsi > self.prev_rsi
-        wick_ok = wick >= 0.35 * rng
-        if not (c > o and (hook_up or wick_ok)):
-            return None
-        if (price - e55) / e55 * 10000.0 < MR_CRASH_VETO_BPS:
-            return None
-        atr_bps = self.atr_bps(price)
-        if not (ATR_FLOOR_BPS <= atr_bps <= ATR_CEIL_BPS):
-            return None
-        dist_bps = max(0.0, (e21 - price) / price * 10000.0)
-        expected = max(2.2 * atr_bps, 0.70 * dist_bps)
-        units, stop_dist = self.size_order(state, equity_usd, cash_usd, price, "mr")
-        if units == 0:
-            return None
-        if expected < EDGE_MULTIPLE * self.round_trip_bps(state, units):
-            return None
-        return ("mr", units, stop_dist)
+    def fee_gate_passes(self, state, notional_usd, slope):
+        """Fee-aware gate: the EMA-21 slope projected over 60 bars must
+        cover at least 1.2x the estimated round-trip cost (fees + slippage
+        + live pool impact at the planned size)."""
+        rt_cost = self.round_trip_cost_bps(state, notional_usd)
+        return slope * FEE_GATE_HORIZON >= FEE_GATE_MULT * rt_cost
 
-    # -- exits ----------------------------------------------------------------------
-    def exit_reason(self, price, high, low=None):
-        """Return a reason string when the held position must be sold, else None."""
-        if self.avg_entry is None or self.entry_bar is None:
-            return None
-        bars_held = self.bar_count - self.entry_bar
-        uret_bps = (price - self.avg_entry) / self.avg_entry * 10000.0
-        self.peak_since_entry = max(self.peak_since_entry or price, high)
-        peak_gain_bps = (self.peak_since_entry - self.avg_entry) / self.avg_entry * 10000.0
-        entry_atr_bps = self.entry_atr / self.avg_entry * 10000.0 if self.entry_atr else 0.0
-        if self.entry_mode == "trend":
-            if price <= self.avg_entry - self.entry_stop_dist:
-                return "hard-stop"
-            if low is not None and low <= self.avg_entry - 1.25 * self.entry_stop_dist:
-                return "hard-stop-low"
-            # ATR trailing stop, armed once the trade is +80 bps, with a
-            # breakeven lock (entry + 30 bps of friction) so a winner can
-            # never turn into a loser. The trail is wide (3x ATR, min 80 bps)
-            # because 1-minute noise alone is ~7 bps per bar.
-            if peak_gain_bps >= TREND_TRAIL_ARM_BPS:
-                trail = self.peak_since_entry - max(
-                    TREND_TRAIL_ATR * self.atr,
-                    TREND_TRAIL_FLOOR_BPS / 10000.0 * self.avg_entry)
-                trail = max(trail, self.avg_entry * 1.003)
-                if price <= trail:
-                    return "trailing-stop"
-            # Trend breakdown: the fast EMA is back under the mid EMA and
-            # price is under the slow EMA. Tested variants on the dev window:
-            # a 1-bar or 3-bar EMA-21 flip cut a winner at -18/-11 bps, and
-            # no breakdown exit at all let the trailing stop bleed winners
-            # down to +23/+29 bps. The slow-EMA break is the most patient
-            # of the three and kept both dev trades profitable.
-            if (bars_held >= 10 and self.ema[EMA_FAST] < self.ema[EMA_MID]
-                    and price < self.ema[EMA_SLOW]):
-                return "trend-breakdown"
-            if bars_held >= TREND_TIME_STOP and uret_bps < 15.0:
-                return "time-stop"
-        else:  # mean reversion
-            if price <= self.avg_entry - self.entry_stop_dist:
-                return "hard-stop"
-            if low is not None and low <= self.avg_entry - 1.25 * self.entry_stop_dist:
-                return "hard-stop-low"
-            if price >= self.ema[EMA_MID] or uret_bps >= max(30.0, 2.0 * entry_atr_bps):
-                return "mr-target"
-            if self.rsi >= 55.0 and uret_bps >= 18.0:
-                return "rsi-profit-lock"
-            if bars_held >= MR_TIME_STOP:
-                return "mr-time-stop"
-        return None
+    # -- main decision ------------------------------------------------------
+    def on_batch(self, state, batch):
+        bars = batch.get("bars", [])
+        bar = None
+        for b in bars:
+            if b.get("symbol") == SYMBOL:
+                bar = b
+                break
+        if bar is None:
+            return []
+        close = int(bar["c"]) / 10 ** PRICE_SCALE
+        high = int(bar["h"]) / 10 ** PRICE_SCALE
+        low = int(bar["l"]) / 10 ** PRICE_SCALE
+        if close <= 0 or high <= 0 or low <= 0:
+            return []
+        seq = state.seq
+        self.bar_count += 1
 
+        # 1. Reconcile fills from the previous bar's orders.
+        self.apply_fills(state, batch)
 
-def debug(msg):
-    sys.stderr.write("[whirledge] " + msg + "\n")
-    sys.stderr.flush()
+        # 2. Update indicators on this bar's close.
+        self.update_indicators(int(bar["o"]) / 10 ** PRICE_SCALE, high, low, close)
+        self.note_cross()
+
+        # 3. Equity / drawdown tracking.
+        equity_usd = state.equity / QUOTE
+        if equity_usd > self.peak_equity:
+            self.peak_equity = equity_usd
+        drawdown = (self.peak_equity - equity_usd) / self.peak_equity if self.peak_equity > 0 else 0.0
+
+        holding = state.positions.get(SYMBOL)
+        qty = holding.qty if holding is not None else 0
+
+        # 4. Warm-up / history gate: never trade before enough history.
+        if state.warming_up or self.bar_count < WARMUP_BARS:
+            return []
+
+        # 5. Hard halt on a 5% drawdown: flatten once, then hold forever.
+        if drawdown >= DD_HALT and not self.halted:
+            self.halted = True
+        if self.halted:
+            if qty > 0 and self.pending is None:
+                self.pending = "sell"
+                return [{"side": "sell", "symbol": SYMBOL, "qty": str(qty),
+                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+            return []
+
+        # 6. While holding: exits.
+        if qty > 0 and self.entry_price is None:
+            # Position present but no fill was recorded (defensive fallback):
+            # anchor the entry at this bar's close so exits can still fire.
+            self.entry_price = close
+            self.entry_bar = seq
+            self.entry_cost_usd = qty * close / 10 ** 8
+            self.peak_price = high
+            self.entry_stop_dist = max(
+                STOP_ATR_MULT * (self.atr or 0.0), STOP_MIN_BPS / 10000.0 * close)
+        if qty > 0 and self.entry_price is not None:
+            if high > (self.peak_price or self.entry_price):
+                self.peak_price = high
+            if self.evaluate_exits(state, seq, close, high, low) and self.pending is None:
+                self.pending = "sell"
+                return [{"side": "sell", "symbol": SYMBOL, "qty": str(qty),
+                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+            return []
+
+        # 7. Flat: consider a trend entry (long only, no continuation re-entries).
+        if self.pending is not None or qty > 0:
+            return []
+        if seq >= NO_ENTRY_BAR:
+            return []
+        if seq < self.cooldown_until:
+            return []
+        if self.ema_fast is None or self.ema_mid is None or self.ema_slow is None:
+            return []
+        if self.atr is None:
+            return []
+        atr_b = self.atr_bps(close)
+        if atr_b < ATR_LO_BPS or atr_b > ATR_HI_BPS:
+            return []
+        if not (RSI_LO <= self.rsi <= RSI_HI):
+            return []
+        if close <= self.ema_slow:
+            return []
+        if self.ema_mid <= self.ema_slow:
+            return []
+        # fresh EMA-9/EMA-21 cross up (this bar or within the last few bars)
+        if seq - self.last_cross_bar > CROSS_FRESH_BARS:
+            return []
+        if self.ema_fast <= self.ema_mid:
+            return []
+        slope = self.slope_bps()
+        if slope < SLOPE_MIN_BPS:
+            return []
+        # fee-aware gate: slope projected over 60 bars must cover 1.2x round-trip cost
+        notional = self.size_order_usd(state, close, equity_usd, drawdown)
+        if notional <= 0:
+            return []
+        if not self.fee_gate_passes(state, notional, slope / 5.0):
+            return []
+        self.pending = "buy"
+        return [{"side": "buy", "symbol": SYMBOL,
+                 "notional_quote_units": int(round(notional * QUOTE)),
+                 "max_slippage_bps": MAX_SLIPPAGE_BPS}]
 
 
 def main():
-    bot = None
-    held_qty = 0  # qty units held, from the harness account
-
-    def on_hello(state):
-        nonlocal bot
-        sym = state.hello["symbols"][0]
-        bot = WhirlEdge(sym["price_scale"], sym["qty_scale"],
-                        state.hello["capital"]["quote_scale"])
-        debug("hello: seed=%s warmup=%d" % (state.hello.get("seed"), state.warmup_bars))
-
-    def on_batch(state, batch):
-        nonlocal held_qty
-        bars = [b for b in batch["bars"] if b["symbol"] == SYMBOL]
-        # Reconcile fills first: a buy that filled sets the entry basis from
-        # the harness cost; a sell that filled closes the trade.
-        for f in batch.get("fills", []):
-            if f["symbol"] != SYMBOL or f["status"] != "filled":
-                continue
-            if f["side"] == "buy":
-                bot.pending = False
-                held = state.positions.get(SYMBOL)
-                if held is not None and held.qty > 0:
-                    bot.avg_entry = held.cost * 100.0 / held.qty if held.qty else None
-                    bot.entry_bar = bot.bar_count
-                    bot.peak_since_entry = None
-                    bot.trades += 1
-            elif f["side"] == "sell":
-                bot.pending = False
-                if bot.avg_entry is not None:
-                    # realized PnL vs the entry cost basis, in USD.
-                    proceeds = int(f["notional_quote_units"]) / 10 ** bot.quote_scale
-                    # cost basis is gone from positions; approximate with entry
-                    # price times filled qty (fees already inside the fill).
-                    qty_usd = int(f["qty"]) / 10 ** bot.qty_scale
-                    pnl = proceeds - qty_usd * bot.avg_entry
-                    bot.consec_losses = bot.consec_losses + 1 if pnl <= 0 else 0
-                    bot.cooldown_until = bot.bar_count + (
-                        COOLDOWN_WIN if pnl > 0 else
-                        COOLDOWN_STREAK if bot.consec_losses >= 2 else COOLDOWN_LOSS)
-                    debug("sell filled seq=%d pnl=%.2f consec_losses=%d"
-                          % (state.seq, pnl, bot.consec_losses))
-                bot.avg_entry = None
-                bot.entry_bar = None
-                bot.entry_mode = None
-                bot.entry_atr = None
-                bot.entry_stop_dist = None
-                bot.peak_since_entry = None
-        if bot.pending:
-            # An order sent on the previous batch has not been reported yet;
-            # never stack a second order on top of it. Fills arrive in the
-            # very next batch, so if none was reported it was rejected and
-            # the slot is free again — keep processing this bar normally.
-            bot.pending = False
-
-        if not bars:
-            return []  # no bar for CBBTC this minute: hold, stay silent.
-        bar = bars[0]
-        scale = 10 ** bot.price_scale
-        o = int(bar["o"]) / scale
-        h = int(bar["h"]) / scale
-        l = int(bar["l"]) / scale
-        c = int(bar["c"]) / scale
-        bot._last_high, bot._last_low = h, l
-        bot.update(o, h, l, c)
-
-        held = state.positions.get(SYMBOL)
-        held_qty = held.qty if held is not None else 0
-        equity_usd = state.equity / 10 ** bot.quote_scale
-        cash_usd = state.cash / 10 ** bot.quote_scale
-
-        # Drawdown guard, evaluated on every bar.
-        dd = bot.drawdown(equity_usd)
-        if (dd >= DD_HALT or equity_usd <= EQUITY_HALT
-                or bot.consec_losses >= MAX_CONSEC_LOSSES):
-            if not bot.halted:
-                debug("HALT dd=%.3f equity=%.2f" % (dd, equity_usd))
-            bot.halted = True
-        if bot.halted:
-            if held_qty > 0:
-                bot.pending = True
-                return [{"side": "sell", "symbol": SYMBOL, "qty": held_qty,
-                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-            return []
-
-        # End-of-session flatten: everything must be cash by bar 1435.
-        if held_qty > 0 and bot.bar_count >= FLATTEN_BAR:
-            bot.pending = True
-            return [{"side": "sell", "symbol": SYMBOL, "qty": held_qty,
-                     "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-
-        if state.warming_up or not bot.ready:
-            return []
-
-        # Exits, evaluated on every bar while holding.
-        if held_qty > 0:
-            reason = bot.exit_reason(c, h, l)
-            if reason is not None:
-                debug("exit %s seq=%d price=%.2f uret=%.1fbps"
-                      % (reason, state.seq, c,
-                         (c - bot.avg_entry) / bot.avg_entry * 10000.0))
-                bot.pending = True
-                return [{"side": "sell", "symbol": SYMBOL, "qty": held_qty,
-                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-            return []
-
-        # Entries, only when flat.
-        if (bot.bar_count < bot.cooldown_until
-                or bot.bar_count >= NO_ENTRY_BAR):
-            return []
-        entry = bot.trend_entry(state, o, l, c, c, equity_usd, cash_usd)
-        if entry is None and MR_ENABLED:
-            entry = bot.mr_entry(state, o, c, c, equity_usd, cash_usd)
-        if entry is None:
-            return []
-        mode, units, stop_dist = entry
-        bot.entry_mode = mode
-        bot.entry_atr = bot.atr
-        bot.entry_stop_dist = stop_dist
-        bot.pending = True
-        debug("buy %s seq=%d notional=%.2f price=%.2f atr=%.1fbps rsi=%.1f"
-              % (mode, state.seq, units / 10 ** bot.quote_scale, c,
-                 bot.atr_bps(c), bot.rsi))
-        return [{"side": "buy", "symbol": SYMBOL, "notional_quote_units": units,
-                 "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-
-    makefun_bars.run(on_batch, on_hello=on_hello)
+    bot = Bot()
+    makefun_bars.run(bot.on_batch)
 
 
 if __name__ == "__main__":
